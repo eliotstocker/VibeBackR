@@ -38,6 +38,9 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           npm ci
           npm run build:site
+          for f in style.css logo.svg logo.png logo-dark.png vibebackr.js vibebackr.mcpb; do
+            test -f "web/dist/$f" || { echo "Missing web/dist/$f" >&2; exit 1; }
+          done
 
   deploy:
     needs: test
@@ -79,6 +82,9 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           npm ci
           npm run build:site
+          for f in style.css logo.svg logo.png logo-dark.png vibebackr.js vibebackr.mcpb; do
+            test -f "web/dist/$f" || { echo "Missing web/dist/$f" >&2; exit 1; }
+          done
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
