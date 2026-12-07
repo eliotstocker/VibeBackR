@@ -1,5 +1,13 @@
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.10.0"
+
+  backend "s3" {
+    bucket       = "vibe-backr-tfstate-eu-west-2-436271942138"
+    key          = "vibebackr/terraform.tfstate"
+    region       = "eu-west-2"
+    use_lockfile = true
+    encrypt      = true
+  }
 
   required_providers {
     aws = {

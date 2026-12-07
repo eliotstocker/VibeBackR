@@ -79,8 +79,8 @@ resource "aws_lambda_function" "vibebackr" {
   filename         = data.archive_file.lambda_zip.output_path
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
 
-  timeout     = 60
-  memory_size = 512
+  timeout     = 30
+  memory_size = 256
 
   layers = [
     # AWS Lambda Web Adapter layer for ARM64 (public AWS Labs layer)
@@ -93,6 +93,8 @@ resource "aws_lambda_function" "vibebackr" {
       AWS_LAMBDA_EXEC_WRAPPER = "/opt/bootstrap"
       PORT                    = "8080"
       AWS_LWA_INVOKE_MODE     = "response_stream"
+      MCP_SSE_IDLE_TIMEOUT    = "15s"
+      DISABLE_MCP_SSE         = "true"
 
       # VibeBackr configuration
       DB_DRIVER        = "postgres"

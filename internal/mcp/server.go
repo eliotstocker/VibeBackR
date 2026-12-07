@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/eliotstocker/vibebackr/internal/billing"
 	"github.com/eliotstocker/vibebackr/internal/domain"
@@ -52,6 +53,14 @@ type Tool struct {
 	InputSchema interface{} `json:"inputSchema"`
 }
 
+// Icon represents an MCP UI icon entry per the 2025-11-25 specification.
+type Icon struct {
+	Src      string   `json:"src"`
+	MimeType string   `json:"mimeType,omitempty"`
+	Sizes    []string `json:"sizes,omitempty"`
+	Theme    string   `json:"theme,omitempty"`
+}
+
 type contextKey string
 
 // BaseURLContextKey is the context key for passing the dynamically resolved canonical VibeBackr URL.
@@ -71,6 +80,7 @@ type Server struct {
 	rateLimiter    *ratelimit.Module
 	baseURL        string
 	providerLister func() []string
+	disableSSE     bool
 	mu             sync.Mutex
 	sseClients     map[string]sseSession
 }
@@ -176,6 +186,25 @@ func (s *Server) SetBaseURL(url string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.baseURL = strings.TrimRight(url, "/")
+}
+
+// SetDisableSSE configures whether legacy SSE GET streams are disabled.
+func (s *Server) SetDisableSSE(disable bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.disableSSE = disable
+}
+
+// IsSSEDisabled returns true if SSE GET streams have been disabled.
+func (s *Server) IsSSEDisabled() bool {
+	s.mu.Lock()
+	disabled := s.disableSSE
+	s.mu.Unlock()
+	if disabled {
+		return true
+	}
+	val := strings.TrimSpace(os.Getenv("DISABLE_MCP_SSE"))
+	return strings.EqualFold(val, "true") || val == "1"
 }
 
 // GetBaseURL resolves the canonical VibeBackr URL from context, configuration, environment, or default.
@@ -289,6 +318,37 @@ Capabilities:
 - Hybrid Search: 768-dimensional semantic vector search (EmbeddingGemma 2) with automatic SQL keyword fallback.
 - Instant Static App Hosting: Deploy a self-contained single-file HTML application for any collection via 'publish_app', served directly from edge storage at https://{dashless_collection_id}.vibebac.kr.
 - Browser SDK & REST API: Canonical endpoint at %s (client SDK available via 'get_client_integration_guide').`, baseURL, baseURL)
+}
+
+// GetServerInfo returns MCP 2025-11-25 server metadata and logo icons for the initialize handshake.
+func (s *Server) GetServerInfo(ctx context.Context) map[string]interface{} {
+	baseURL := s.GetBaseURL(ctx)
+	return map[string]interface{}{
+		"name":        "vibebackr",
+		"title":       "VibeBackr",
+		"version":     "1.0.0",
+		"description": "Cloud persistence, authentication, and hybrid vector search backend for web applications and AI assistants.",
+		"websiteUrl":  baseURL,
+		"icons": []Icon{
+			{
+				Src:      baseURL + "/logo-dark.png",
+				MimeType: "image/png",
+				Sizes:    []string{"512x512"},
+				Theme:    "light",
+			},
+			{
+				Src:      baseURL + "/logo.png",
+				MimeType: "image/png",
+				Sizes:    []string{"512x512"},
+				Theme:    "dark",
+			},
+			{
+				Src:      baseURL + "/logo.svg",
+				MimeType: "image/svg+xml",
+				Sizes:    []string{"any"},
+			},
+		},
+	}
 }
 
 // GetToolDefinitions returns the catalog of exposed agent tools.
@@ -513,7 +573,7 @@ func (s *Server) HandleRPC(ctx context.Context, req JSONRPCRequest, caller *doma
 
 	switch req.Method {
 	case "initialize":
-		protocolVersion := "2025-06-18"
+		protocolVersion := "2025-11-25"
 		if len(req.Params) > 0 {
 			var initParams struct {
 				ProtocolVersion string `json:"protocolVersion"`
@@ -524,10 +584,7 @@ func (s *Server) HandleRPC(ctx context.Context, req JSONRPCRequest, caller *doma
 		}
 		resp.Result = map[string]interface{}{
 			"protocolVersion": protocolVersion,
-			"serverInfo": map[string]interface{}{
-				"name":    "vibebackr",
-				"version": "1.0.0",
-			},
+			"serverInfo":      s.GetServerInfo(ctx),
 			"capabilities": map[string]interface{}{
 				"tools": map[string]interface{}{},
 			},
@@ -1369,7 +1426,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, defaultUser *
 
 	protocolVersion := r.Header.Get("MCP-Protocol-Version")
 	if protocolVersion == "" {
-		protocolVersion = "2025-06-18"
+		protocolVersion = "2025-11-25"
 	}
 	w.Header().Set("MCP-Protocol-Version", protocolVersion)
 
@@ -1402,6 +1459,39 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, defaultUser *
 	}
 
 	if r.Method == http.MethodGet {
+		// Content negotiation: return immediate status JSON if client did not ask for SSE
+		accept := r.Header.Get("Accept")
+		wantsSSE := strings.Contains(accept, "text/event-stream") ||
+			r.URL.Query().Get("sessionId") != "" ||
+			r.URL.Query().Get("clientId") != "" ||
+			r.URL.Query().Get("token") != "" ||
+			r.URL.Query().Get("access_token") != "" ||
+			r.Header.Get("Mcp-Session-Id") != ""
+
+		if s.IsSSEDisabled() && wantsSSE {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":     "SSE streaming is disabled on this server. Connect using Streamable HTTP (POST /mcp).",
+				"status":    "error",
+				"transport": "streamable-http",
+				"methods":   []string{"POST"},
+			})
+			return
+		}
+
+		if !wantsSSE {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":    "ok",
+				"transport": "streamable-http",
+				"methods":   []string{"POST"},
+			})
+			return
+		}
+
 		// SSE stream
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -1436,16 +1526,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, defaultUser *
 			s.mu.Unlock()
 		}()
 
+		// Advise client to delay reconnection by at least 15s instead of aggressive 1s hammering
+		fmt.Fprintf(w, "retry: 15000\n\n")
+
 		// Only emit legacy 2024-11-05 endpoint discovery event if the client did not connect with Streamable HTTP headers
 		if !isStreamableHTTPGet {
 			fmt.Fprintf(w, "event: endpoint\ndata: /mcp?sessionId=%s&clientId=%s\n\n", sessionID, sessionID)
 		}
 		flusher.Flush()
 
+		idleDuration := 10 * time.Minute
+		if os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != "" || os.Getenv("LAMBDA_TASK_ROOT") != "" {
+			idleDuration = 15 * time.Second
+		}
+		if sTimeout := os.Getenv("MCP_SSE_IDLE_TIMEOUT"); sTimeout != "" {
+			if d, err := time.ParseDuration(sTimeout); err == nil && d > 0 {
+				idleDuration = d
+			}
+		}
+
+		idleTimer := time.NewTimer(idleDuration)
+		defer idleTimer.Stop()
+
 		notify := r.Context().Done()
 		for {
 			select {
 			case <-notify:
+				return
+			case <-idleTimer.C:
+				//clean exit on idle timeout to prevent spinning serverless execution
 				return
 			case msg, ok := <-msgChan:
 				if !ok {
@@ -1453,6 +1562,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, defaultUser *
 				}
 				fmt.Fprintf(w, "data: %s\n\n", string(msg))
 				flusher.Flush()
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleTimer.Reset(idleDuration)
 			}
 		}
 	}

@@ -1,6 +1,10 @@
+locals {
+  aws_shared_config_files = fileexists("${path.module}/.aws_tf_config") ? ["${path.module}/.aws_tf_config"] : []
+}
+
 provider "aws" {
   region              = var.aws_region
-  shared_config_files = ["${path.module}/.aws_tf_config"]
+  shared_config_files = local.aws_shared_config_files
 }
 
 data "aws_caller_identity" "current" {}
@@ -9,7 +13,7 @@ data "aws_caller_identity" "current" {}
 provider "aws" {
   alias               = "us_east_1"
   region              = "us-east-1"
-  shared_config_files = ["${path.module}/.aws_tf_config"]
+  shared_config_files = local.aws_shared_config_files
 }
 
 provider "neon" {

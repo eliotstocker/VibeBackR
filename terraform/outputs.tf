@@ -23,6 +23,11 @@ output "cloudfront_distribution_domain" {
   value       = aws_cloudfront_distribution.cf.domain_name
 }
 
+output "cloudfront_distribution_id" {
+  description = "CloudFront distribution ID for cache invalidation"
+  value       = aws_cloudfront_distribution.cf.id
+}
+
 output "neon_connection_string" {
   description = "Neon PostgreSQL connection URI routed through the connection pooler (sensitive)"
   value       = neon_project.vibebackr.connection_uri_pooler

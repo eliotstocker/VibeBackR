@@ -1232,10 +1232,30 @@ func (r *sqlRepo) CreateOAuthClient(ctx context.Context, client *domain.OAuthCli
 	if client.CreatedAt.IsZero() {
 		client.CreatedAt = time.Now().UTC()
 	}
-	query := `
-	INSERT INTO oauth_clients (id, client_secret, client_name, redirect_uris, grant_types, created_at)
-	VALUES (:id, :client_secret, :client_name, :redirect_uris, :grant_types, :created_at)
-	`
+	var query string
+	if r.database.Driver == db.DriverSQLite {
+		query = `
+		INSERT INTO oauth_clients (id, client_secret, client_name, redirect_uris, grant_types, created_at)
+		VALUES (:id, :client_secret, :client_name, :redirect_uris, :grant_types, :created_at)
+		ON CONFLICT(id) DO UPDATE SET
+			client_secret = excluded.client_secret,
+			client_name = excluded.client_name,
+			redirect_uris = excluded.redirect_uris,
+			grant_types = excluded.grant_types,
+			created_at = excluded.created_at
+		`
+	} else {
+		query = `
+		INSERT INTO oauth_clients (id, client_secret, client_name, redirect_uris, grant_types, created_at)
+		VALUES (:id, :client_secret, :client_name, :redirect_uris, :grant_types, :created_at)
+		ON CONFLICT(id) DO UPDATE SET
+			client_secret = EXCLUDED.client_secret,
+			client_name = EXCLUDED.client_name,
+			redirect_uris = EXCLUDED.redirect_uris,
+			grant_types = EXCLUDED.grant_types,
+			created_at = EXCLUDED.created_at
+		`
+	}
 	_, err := r.database.NamedExecContext(ctx, query, client)
 	return err
 }

@@ -136,6 +136,91 @@ resource "aws_cloudfront_function" "url_rewrite" {
   EOF
 }
 
+# CloudFront Function to answer CORS OPTIONS preflight requests and block SSE directly at the edge
+resource "aws_cloudfront_function" "edge_cors" {
+  name    = "${var.app_name}-edge-cors"
+  runtime = "cloudfront-js-2.0"
+  comment = "Answer CORS OPTIONS and block legacy MCP SSE directly at CloudFront edge"
+  publish = true
+  code    = <<-EOF
+    function handler(event) {
+      var request = event.request;
+      var uri = request.uri;
+
+      // 1. Answer CORS OPTIONS preflights directly at edge
+      if (request.method === "OPTIONS") {
+        return {
+          statusCode: 204,
+          statusDescription: "No Content",
+          headers: {
+            "access-control-allow-origin": { value: "*" },
+            "access-control-allow-methods": { value: "GET, POST, PUT, DELETE, PATCH, OPTIONS" },
+            "access-control-allow-headers": { value: "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID" },
+            "access-control-expose-headers": { value: "Mcp-Session-Id, MCP-Protocol-Version" },
+            "access-control-max-age": { value: "86400" }
+          }
+        };
+      }
+
+      // 2. Intercept GET requests to /mcp at edge so Lambda is never booted for SSE or status probes
+      if (request.method === "GET" && (uri === "/mcp" || uri === "/mcp/" || uri.indexOf("/mcp/") === 0)) {
+        var headers = request.headers;
+        var accept = headers.accept && headers.accept.value ? headers.accept.value.toLowerCase() : "";
+        var query = request.querystring || {};
+        var isSSE = accept.indexOf("text/event-stream") !== -1
+          || (headers["mcp-session-id"] && headers["mcp-session-id"].value)
+          || query.sessionId
+          || query.clientId
+          || query.token
+          || query.access_token;
+
+        if (isSSE) {
+          return {
+            statusCode: 405,
+            statusDescription: "Method Not Allowed",
+            headers: {
+              "content-type": { value: "application/json" },
+              "access-control-allow-origin": { value: "*" },
+              "cache-control": { value: "public, max-age=3600" },
+              "allow": { value: "POST, OPTIONS" }
+            },
+            body: {
+              encoding: "text",
+              data: JSON.stringify({
+                error: "SSE streaming is disabled on this server. Connect using Streamable HTTP (POST /mcp).",
+                status: "error",
+                transport: "streamable-http",
+                methods: ["POST"]
+              })
+            }
+          };
+        }
+
+        // Plain GET probe without SSE headers: return status JSON directly from edge
+        return {
+          statusCode: 200,
+          statusDescription: "OK",
+          headers: {
+            "content-type": { value: "application/json" },
+            "access-control-allow-origin": { value: "*" },
+            "cache-control": { value: "public, max-age=3600" }
+          },
+          body: {
+            encoding: "text",
+            data: JSON.stringify({
+              status: "ok",
+              transport: "streamable-http",
+              methods: ["POST"]
+            })
+          }
+        };
+      }
+
+      return request;
+    }
+  EOF
+}
+
 # CloudFront Response Headers Policy for Agent Discovery
 resource "aws_cloudfront_response_headers_policy" "agent_headers" {
   name    = "${var.app_name}-agent-headers"
@@ -216,7 +301,7 @@ resource "aws_cloudfront_distribution" "cf" {
     viewer_protocol_policy = "redirect-to-https"
     allowed_methods        = ["GET", "HEAD"]
     cached_methods         = ["GET", "HEAD"]
-    cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
+    cache_policy_id        = data.aws_cloudfront_cache_policy.caching_optimized.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
   }
 
@@ -228,6 +313,11 @@ resource "aws_cloudfront_distribution" "cf" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.edge_cors.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -238,6 +328,11 @@ resource "aws_cloudfront_distribution" "cf" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.edge_cors.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -248,6 +343,11 @@ resource "aws_cloudfront_distribution" "cf" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.edge_cors.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -258,6 +358,11 @@ resource "aws_cloudfront_distribution" "cf" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.edge_cors.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -268,6 +373,11 @@ resource "aws_cloudfront_distribution" "cf" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.edge_cors.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -276,7 +386,7 @@ resource "aws_cloudfront_distribution" "cf" {
     viewer_protocol_policy = "redirect-to-https"
     allowed_methods        = ["GET", "HEAD"]
     cached_methods         = ["GET", "HEAD"]
-    cache_policy_id        = data.aws_cloudfront_cache_policy.caching_disabled.id
+    cache_policy_id        = data.aws_cloudfront_cache_policy.caching_optimized.id
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
   }
 

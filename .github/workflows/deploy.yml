@@ -1,0 +1,119 @@
+name: Test & Deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Run Go tests
+        run: go test -count=1 ./internal/...
+
+      - name: Verify Linux ARM64 build
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/vibebackr ./cmd/vibebackr
+
+      - name: Build static site
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          npm ci
+          npm run build:site
+
+  deploy:
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Refresh .mcpb bundle
+        run: go test -count=1 ./internal/mcp
+
+      - name: Build Linux ARM64 binary for Lambda
+        run: |
+          mkdir -p terraform/dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o terraform/dist/vibebackr ./cmd/vibebackr
+
+      - name: Build static site
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          npm ci
+          npm run build:site
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Write Terraform variables
+        env:
+          TERRAFORM_TFVARS: ${{ secrets.TERRAFORM_TFVARS }}
+        run: |
+          if [ -z "$TERRAFORM_TFVARS" ]; then
+            echo "TERRAFORM_TFVARS secret is missing or empty" >&2
+            exit 1
+          fi
+          printf '%s\n' "$TERRAFORM_TFVARS" > terraform/ci.auto.tfvars
+          chmod 600 terraform/ci.auto.tfvars
+
+      - name: Terraform Init
+        run: terraform -chdir=terraform init -input=false
+
+      - name: Terraform Apply
+        run: terraform -chdir=terraform apply -input=false -auto-approve
+
+      - name: Invalidate CloudFront cache
+        run: |
+          CF_ID="$(terraform -chdir=terraform output -raw cloudfront_distribution_id)"
+          aws cloudfront create-invalidation --distribution-id "$CF_ID" --paths "/*"
+
+      - name: Clean up Terraform variables
+        if: always()
+        run: rm -f terraform/ci.auto.tfvars

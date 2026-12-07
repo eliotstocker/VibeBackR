@@ -285,6 +285,61 @@ func TestDynamicInstructionsAndBaseURL(t *testing.T) {
 		t.Fatalf("expected instructions to describe the VibeBackr service, got: %s", instructions)
 	}
 
+	var parsedInit struct {
+		ServerInfo struct {
+			Name       string     `json:"name"`
+			Title      string     `json:"title"`
+			WebsiteURL string     `json:"websiteUrl"`
+			Icons      []mcp.Icon `json:"icons"`
+		} `json:"serverInfo"`
+	}
+	rawInit, err := json.Marshal(resMap)
+	if err != nil {
+		t.Fatalf("failed marshaling initialize result: %v", err)
+	}
+	if err := json.Unmarshal(rawInit, &parsedInit); err != nil {
+		t.Fatalf("failed unmarshaling initialize result: %v", err)
+	}
+	if parsedInit.ServerInfo.Name != "vibebackr" || parsedInit.ServerInfo.Title != "VibeBackr" || parsedInit.ServerInfo.WebsiteURL != "https://vibebac.kr" {
+		t.Fatalf("unexpected serverInfo metadata: %+v", parsedInit.ServerInfo)
+	}
+	if len(parsedInit.ServerInfo.Icons) != 3 {
+		t.Fatalf("expected 3 serverInfo icons, got %d: %+v", len(parsedInit.ServerInfo.Icons), parsedInit.ServerInfo.Icons)
+	}
+	expectedIcons := []mcp.Icon{
+		{Src: "https://vibebac.kr/logo-dark.png", MimeType: "image/png", Sizes: []string{"512x512"}, Theme: "light"},
+		{Src: "https://vibebac.kr/logo.png", MimeType: "image/png", Sizes: []string{"512x512"}, Theme: "dark"},
+		{Src: "https://vibebac.kr/logo.svg", MimeType: "image/svg+xml", Sizes: []string{"any"}},
+	}
+	for i, want := range expectedIcons {
+		got := parsedInit.ServerInfo.Icons[i]
+		if got.Src != want.Src || got.MimeType != want.MimeType || got.Theme != want.Theme || len(got.Sizes) != len(want.Sizes) || got.Sizes[0] != want.Sizes[0] {
+			t.Fatalf("icon[%d] mismatch: got %+v, want %+v", i, got, want)
+		}
+	}
+
+	customCtx := context.WithValue(ctx, mcp.BaseURLContextKey, "https://custom.example.com")
+	customInitResp := server.HandleRPC(customCtx, initReq, admin)
+	if customInitResp.Error != nil {
+		t.Fatalf("custom baseURL initialize failed: %v", customInitResp.Error)
+	}
+	rawCustomInit, err := json.Marshal(customInitResp.Result)
+	if err != nil {
+		t.Fatalf("failed marshaling custom initialize result: %v", err)
+	}
+	var parsedCustomInit struct {
+		ServerInfo struct {
+			WebsiteURL string     `json:"websiteUrl"`
+			Icons      []mcp.Icon `json:"icons"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(rawCustomInit, &parsedCustomInit); err != nil {
+		t.Fatalf("failed unmarshaling custom initialize result: %v", err)
+	}
+	if parsedCustomInit.ServerInfo.WebsiteURL != "https://custom.example.com" || len(parsedCustomInit.ServerInfo.Icons) < 1 || parsedCustomInit.ServerInfo.Icons[0].Src != "https://custom.example.com/logo-dark.png" {
+		t.Fatalf("expected custom baseURL in serverInfo, got: %+v", parsedCustomInit.ServerInfo)
+	}
+
 	extractToolText := func(resp mcp.JSONRPCResponse) string {
 		b, _ := json.Marshal(resp.Result)
 		var res struct {
@@ -548,6 +603,54 @@ func TestStreamableHTTP(t *testing.T) {
 		cancelSSE()
 		<-sseDone
 	})
+
+	// 8. SSE idle timeout closes connection cleanly without holding Lambda open
+	t.Run("SSE Stream Retry and Idle Timeout", func(t *testing.T) {
+		t.Setenv("MCP_SSE_IDLE_TIMEOUT", "60ms")
+
+		wSSE := httptest.NewRecorder()
+		sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		sseReq.Header.Set("Accept", "text/event-stream")
+
+		done := make(chan struct{})
+		go func() {
+			server.ServeHTTP(wSSE, sseReq, admin)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			//exited via idle timer
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected SSE stream to exit within idle timeout, but it hung")
+		}
+
+		body := wSSE.Body.String()
+		if !strings.Contains(body, "retry: 15000") {
+			t.Fatalf("expected retry: 15000 in SSE output, got: %s", body)
+		}
+		if !strings.Contains(body, "event: endpoint") {
+			t.Fatalf("expected event: endpoint in SSE output, got: %s", body)
+		}
+	})
+
+	// 9. When DISABLE_MCP_SSE is true, GET with SSE headers returns 405 Method Not Allowed immediately
+	t.Run("SSE Disabled Rejection", func(t *testing.T) {
+		t.Setenv("DISABLE_MCP_SSE", "true")
+
+		wSSE := httptest.NewRecorder()
+		sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		sseReq.Header.Set("Accept", "text/event-stream")
+
+		server.ServeHTTP(wSSE, sseReq, admin)
+
+		if wSSE.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 Method Not Allowed when SSE is disabled, got %d", wSSE.Code)
+		}
+		if !strings.Contains(wSSE.Body.String(), "SSE streaming is disabled") {
+			t.Fatalf("expected error message in body, got: %s", wSSE.Body.String())
+		}
+	})
 }
 
 func TestBuildMCPB(t *testing.T) {
@@ -600,10 +703,16 @@ func TestBuildMCPB(t *testing.T) {
 	if manifest["name"] != "vibebackr" {
 		t.Fatalf("expected name vibebackr, got %v", manifest["name"])
 	}
+	if manifest["icon"] != "logo.svg" {
+		t.Fatalf("expected icon logo.svg, got %v", manifest["icon"])
+	}
 
 	bridgeJS, ok := files["server/index.js"]
 	if !ok || !strings.Contains(string(bridgeJS), "https://vibebac.kr") {
 		t.Fatalf("server/index.js missing or invalid in .mcpb archive")
+	}
+	if !strings.Contains(string(bridgeJS), "logo-dark.png") {
+		t.Fatalf("expected server/index.js fallback serverInfo to reference logo-dark.png")
 	}
 	if logoSVG, ok := files["logo.svg"]; !ok || !strings.Contains(string(logoSVG), `filter id="cyanGlow"`) {
 		t.Fatalf("logo.svg missing or invalid in .mcpb archive")

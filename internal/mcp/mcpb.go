@@ -125,6 +125,7 @@ func (s *Server) BuildMCPB(ctx context.Context) ([]byte, error) {
 		"name":             "vibebackr",
 		"display_name":     "VibeBackr",
 		"version":          "1.0.0",
+		"icon":             "logo.svg",
 		"description":      "Cloud persistence, authentication, and hybrid vector search backend for AI assistants and web applications - collections, universal records, and 5-tier ACLs.",
 		"long_description": s.GetInstructions(ctx),
 		"author": map[string]string{
@@ -170,6 +171,10 @@ func (s *Server) BuildMCPB(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	serverInfoJSON, err := json.Marshal(s.GetServerInfo(ctx))
+	if err != nil {
+		return nil, err
+	}
 
 	bridgeScript := fmt.Sprintf(`#!/usr/bin/env node
 //stdio bridge to %s/mcp with browser oauth sign-in and token refresh
@@ -184,6 +189,7 @@ const BASE_URL = (process.env.VIBEBACKR_URL || %q).replace(/\/+$/, '');
 const CRED_DIR = path.join(os.homedir(), '.vibebackr');
 const CRED_FILE = path.join(CRED_DIR, 'credentials.json');
 const SERVER_INSTRUCTIONS = %s;
+const SERVER_INFO = %s;
 const STATIC_TOOLS = %s;
 
 function loadCredentials() {
@@ -333,7 +339,7 @@ function postMCP(msg) {
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
-        'MCP-Protocol-Version': '2025-06-18',
+        'MCP-Protocol-Version': '2025-11-25',
         Authorization: 'Bearer ' + creds.access_token
     };
     if(state.mcpSessionId) {
@@ -443,9 +449,9 @@ rl.on('line', line => {
                     jsonrpc: '2.0',
                     id: msg.id,
                     result: {
-                        protocolVersion: (msg.params && msg.params.protocolVersion) || '2025-06-18',
+                        protocolVersion: (msg.params && msg.params.protocolVersion) || '2025-11-25',
                         capabilities: {tools: {}},
-                        serverInfo: {name: 'vibebackr-mcp', version: '1.0.0'},
+                        serverInfo: SERVER_INFO,
                         instructions: SERVER_INSTRUCTIONS
                     }
                 });
@@ -487,7 +493,7 @@ rl.on('line', line => {
             });
         });
 });
-`, baseURL, baseURL, string(instructionsJSON), string(toolsJSON))
+`, baseURL, baseURL, string(instructionsJSON), string(serverInfoJSON), string(toolsJSON))
 
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)

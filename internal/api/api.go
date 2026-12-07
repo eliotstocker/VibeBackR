@@ -111,6 +111,10 @@ func (s *Server) rateLimitCollection(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 
+	// Health check endpoints
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
 	// MCP streamable endpoint
 	mux.HandleFunc("/mcp", s.handleMCP)
 
@@ -360,7 +364,38 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		caller, _ = s.authenticateToken(r.Context(), tokenStr)
 	}
 	baseURL := s.getBaseURL(r)
+	accept := r.Header.Get("Accept")
+	wantsSSE := strings.Contains(accept, "text/event-stream") ||
+		r.URL.Query().Get("sessionId") != "" ||
+		r.URL.Query().Get("clientId") != "" ||
+		r.URL.Query().Get("token") != "" ||
+		r.URL.Query().Get("access_token") != "" ||
+		r.Header.Get("Mcp-Session-Id") != ""
+
+	if r.Method == http.MethodGet && s.mcpServer.IsSSEDisabled() && wantsSSE {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		s.jsonResponse(w, map[string]interface{}{
+			"error":     "SSE streaming is disabled on this server. Connect using Streamable HTTP (POST /mcp).",
+			"status":    "error",
+			"transport": "streamable-http",
+			"methods":   []string{"POST"},
+		}, http.StatusMethodNotAllowed)
+		return
+	}
+
 	if caller == nil {
+		if r.Method == http.MethodGet && !wantsSSE {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			s.jsonResponse(w, map[string]interface{}{
+				"status":    "ok",
+				"transport": "streamable-http",
+				"methods":   []string{"POST"},
+			}, http.StatusOK)
+			return
+		}
+
 		realm := r.Host
 		if canonical := os.Getenv("CANONICAL_DOMAIN"); canonical != "" {
 			realm = canonical
@@ -373,6 +408,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	s.mcpServer.ServeHTTP(w, r.WithContext(ctx), caller)
 }
 
+// GET /health and /api/health
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	s.jsonResponse(w, map[string]string{"status": "ok"}, http.StatusOK)
+}
+
 func (s *Server) getBaseURL(r *http.Request) string {
 	return s.mcpServer.GetBaseURLFromRequest(r)
 }
@@ -380,6 +421,7 @@ func (s *Server) getBaseURL(r *http.Request) string {
 // GET /.well-known/oauth-protected-resource and /.well-known/oauth-protected-resource/mcp (RFC 9728)
 func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
 	baseURL := s.getBaseURL(r)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 
 	s.jsonResponse(w, map[string]interface{}{
 		"resource":                 baseURL + "/mcp",
@@ -393,18 +435,37 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 // GET /.well-known/oauth-authorization-server and /.well-known/openid-configuration (RFC 8414)
 func (s *Server) handleOAuthMetadata(w http.ResponseWriter, r *http.Request) {
 	baseURL := s.getBaseURL(r)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 
 	s.jsonResponse(w, map[string]interface{}{
-		"issuer":                                baseURL,
-		"authorization_endpoint":                baseURL + "/oauth/authorize",
-		"token_endpoint":                        baseURL + "/oauth/token",
-		"registration_endpoint":                 baseURL + "/oauth/register",
-		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code", "client_credentials", "refresh_token"},
-		"code_challenge_methods_supported":      []string{"S256", "plain"},
-		"token_endpoint_auth_methods_supported": []string{"client_secret_post", "client_secret_basic", "none"},
-		"scopes_supported":                      []string{"openid", "profile", "email", "mcp"},
+		"issuer":                                     baseURL,
+		"authorization_endpoint":                     baseURL + "/oauth/authorize",
+		"token_endpoint":                             baseURL + "/oauth/token",
+		"registration_endpoint":                      baseURL + "/oauth/register",
+		"client_id_metadata_document_supported":      true,
+		"response_types_supported":                   []string{"code"},
+		"grant_types_supported":                      []string{"authorization_code", "client_credentials", "refresh_token"},
+		"code_challenge_methods_supported":           []string{"S256", "plain"},
+		"token_endpoint_auth_methods_supported":      []string{"client_secret_post", "client_secret_basic", "none"},
+		"scopes_supported":                           []string{"openid", "profile", "email", "mcp"},
 	}, http.StatusOK)
+}
+
+func (s *Server) resolveOAuthClient(ctx context.Context, clientID string) (*domain.OAuthClient, error) {
+	if !auth.IsCIMDClientID(clientID) {
+		return s.repo.GetOAuthClient(ctx, clientID)
+	}
+	if cached, err := s.repo.GetOAuthClient(ctx, clientID); err == nil && time.Since(cached.CreatedAt) < auth.CIMDCacheTTL {
+		return cached, nil
+	}
+	client, err := auth.FetchCIMDClient(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.CreateOAuthClient(ctx, client); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 // POST /oauth/register (RFC 7591 Dynamic Client Registration)
@@ -462,7 +523,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 
 	var client *domain.OAuthClient
 	if clientID != "" {
-		client, _ = s.repo.GetOAuthClient(r.Context(), clientID)
+		client, _ = s.resolveOAuthClient(r.Context(), clientID)
 	}
 
 	switch grantType {
@@ -649,7 +710,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.repo.GetOAuthClient(r.Context(), clientID)
+	client, err := s.resolveOAuthClient(r.Context(), clientID)
 	if err != nil {
 		s.jsonError(w, "invalid client_id", http.StatusBadRequest)
 		return
@@ -720,7 +781,7 @@ func (s *Server) handleOAuthAuthorizeSubmit(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	client, err := s.repo.GetOAuthClient(r.Context(), clientID)
+	client, err := s.resolveOAuthClient(r.Context(), clientID)
 	if err != nil {
 		s.jsonError(w, "invalid client_id", http.StatusBadRequest)
 		return
@@ -789,7 +850,7 @@ func (s *Server) handleOAuthClientInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.repo.GetOAuthClient(r.Context(), clientID)
+	client, err := s.resolveOAuthClient(r.Context(), clientID)
 	if err != nil {
 		s.jsonError(w, "client not found", http.StatusNotFound)
 		return

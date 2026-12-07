@@ -61,6 +61,13 @@ func defaultCollectionLimitsEnabled() bool {
 	return strings.TrimSpace(os.Getenv("MAX_COLLECTION_RECORDS")) != "" || strings.TrimSpace(os.Getenv("MAX_RECORD_BYTES")) != ""
 }
 
+func defaultDisableMCPSSE() bool {
+	if val := strings.TrimSpace(os.Getenv("DISABLE_MCP_SSE")); val != "" {
+		return strings.EqualFold(val, "true") || val == "1"
+	}
+	return false
+}
+
 func main() {
 	var (
 		port             = flag.String("port", getEnv("PORT", "8080"), "HTTP server port")
@@ -83,6 +90,7 @@ func main() {
 		voucherCode      = flag.String("code", "", "Voucher code (for 'vibebackr voucher' command)")
 		voucherPlan      = flag.String("plan", "pro", "Voucher plan: 'pro' (25 collections) or 'starter' (10 collections)")
 		voucherUses      = flag.Int("max-uses", 1, "Maximum redemptions for voucher (0 for unlimited)")
+		disableMCPSSE    = flag.Bool("disable-mcp-sse", defaultDisableMCPSSE(), "Disable legacy SSE GET /mcp stream in favor of Streamable HTTP POST (DISABLE_MCP_SSE=true)")
 	)
 
 	flag.Usage = func() {
@@ -180,6 +188,9 @@ func main() {
 
 	searchEngine := search.NewSearchEngine(database, repo, embedder)
 	mcpServer := mcp.NewServer(repo, searchEngine)
+	if *disableMCPSSE {
+		mcpServer.SetDisableSSE(true)
+	}
 	if billingMod != nil {
 		mcpServer.SetBilling(billingMod)
 	}

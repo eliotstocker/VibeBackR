@@ -124,6 +124,129 @@ func TestDCRAndOAuthFlow(t *testing.T) {
 	}
 }
 
+func TestCIMDOAuthFlow(t *testing.T) {
+	handler, _, tm, user := setupTestServer(t)
+
+	// 1. Verify /.well-known/oauth-authorization-server advertises both DCR and CIMD
+	metaReq := httptest.NewRequest("GET", "/.well-known/oauth-authorization-server", nil)
+	wMeta := httptest.NewRecorder()
+	handler.ServeHTTP(wMeta, metaReq)
+	if wMeta.Code != http.StatusOK {
+		t.Fatalf("expected 200 for oauth metadata, got %d", wMeta.Code)
+	}
+	var meta map[string]interface{}
+	_ = json.Unmarshal(wMeta.Body.Bytes(), &meta)
+	if meta["client_id_metadata_document_supported"] != true {
+		t.Fatalf("expected client_id_metadata_document_supported=true, got %v", meta["client_id_metadata_document_supported"])
+	}
+	if meta["registration_endpoint"] == nil {
+		t.Fatalf("expected registration_endpoint alongside CIMD")
+	}
+
+	// 2. Host a mock CIMD metadata document over HTTPS
+	var cimdURL string
+	fetchCount := 0
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"client_id":                  cimdURL,
+			"client_name":                "CIMD Agent App",
+			"redirect_uris":              []string{"https://cimd-agent.example.com/callback"},
+			"grant_types":                []string{"authorization_code", "refresh_token"},
+			"token_endpoint_auth_method": "none",
+		})
+	}))
+	defer tlsSrv.Close()
+	cimdURL = tlsSrv.URL + "/oauth/client-metadata.json"
+
+	auth.CIMDHTTPClient = tlsSrv.Client()
+	defer func() { auth.CIMDHTTPClient = nil }()
+
+	// 3. GET /oauth/authorize with CIMD URL fetches metadata and redirects to /login
+	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(codeVerifier))
+	codeChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	authParams := url.Values{}
+	authParams.Set("client_id", cimdURL)
+	authParams.Set("redirect_uri", "https://cimd-agent.example.com/callback")
+	authParams.Set("response_type", "code")
+	authParams.Set("code_challenge", codeChallenge)
+	authParams.Set("code_challenge_method", "S256")
+	authParams.Set("state", "cimd_state_1")
+
+	reqAuth := httptest.NewRequest("GET", "/oauth/authorize?"+authParams.Encode(), nil)
+	wAuth := httptest.NewRecorder()
+	handler.ServeHTTP(wAuth, reqAuth)
+	if wAuth.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect for CIMD authorize, got %d: %s", wAuth.Code, wAuth.Body.String())
+	}
+	if fetchCount != 1 {
+		t.Fatalf("expected 1 CIMD HTTP fetch on initial authorize, got %d", fetchCount)
+	}
+
+	// 4. GET /oauth/client-info resolves cached CIMD client without re-fetching
+	reqInfo := httptest.NewRequest("GET", "/oauth/client-info?client_id="+url.QueryEscape(cimdURL), nil)
+	wInfo := httptest.NewRecorder()
+	handler.ServeHTTP(wInfo, reqInfo)
+	if wInfo.Code != http.StatusOK {
+		t.Fatalf("expected 200 for CIMD client-info, got %d", wInfo.Code)
+	}
+	var infoRes map[string]interface{}
+	_ = json.Unmarshal(wInfo.Body.Bytes(), &infoRes)
+	if infoRes["client_name"] != "CIMD Agent App" {
+		t.Fatalf("expected client_name 'CIMD Agent App', got %v", infoRes["client_name"])
+	}
+	if fetchCount != 1 {
+		t.Fatalf("expected cached CIMD client on client-info, got %d fetches", fetchCount)
+	}
+
+	// 5. POST /oauth/authorize issues authorization code for CIMD client
+	userToken, _ := tm.GenerateToken(user)
+	submitBody, _ := json.Marshal(map[string]string{
+		"client_id":             cimdURL,
+		"redirect_uri":          "https://cimd-agent.example.com/callback",
+		"code_challenge":        codeChallenge,
+		"code_challenge_method": "S256",
+		"state":                 "cimd_state_1",
+	})
+	reqConsent := httptest.NewRequest("POST", "/oauth/authorize", bytes.NewReader(submitBody))
+	reqConsent.Header.Set("Content-Type", "application/json")
+	reqConsent.Header.Set("Authorization", "Bearer "+userToken)
+	wConsent := httptest.NewRecorder()
+	handler.ServeHTTP(wConsent, reqConsent)
+	if wConsent.Code != http.StatusOK {
+		t.Fatalf("expected 200 for CIMD consent submit, got %d: %s", wConsent.Code, wConsent.Body.String())
+	}
+	var consentRes map[string]string
+	_ = json.Unmarshal(wConsent.Body.Bytes(), &consentRes)
+	authCodeVal := consentRes["code"]
+	if authCodeVal == "" {
+		t.Fatalf("missing code in CIMD consent response")
+	}
+
+	// 6. POST /oauth/token exchanges authorization code for tokens using CIMD client_id
+	tokenForm := url.Values{}
+	tokenForm.Set("grant_type", "authorization_code")
+	tokenForm.Set("client_id", cimdURL)
+	tokenForm.Set("code", authCodeVal)
+	tokenForm.Set("code_verifier", codeVerifier)
+
+	reqToken := httptest.NewRequest("POST", "/oauth/token", strings.NewReader(tokenForm.Encode()))
+	reqToken.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wToken := httptest.NewRecorder()
+	handler.ServeHTTP(wToken, reqToken)
+	if wToken.Code != http.StatusOK {
+		t.Fatalf("expected 200 for CIMD token exchange, got %d: %s", wToken.Code, wToken.Body.String())
+	}
+	var tokenData map[string]interface{}
+	_ = json.Unmarshal(wToken.Body.Bytes(), &tokenData)
+	if tokenData["access_token"] == nil {
+		t.Fatalf("missing access_token in CIMD token response")
+	}
+}
+
 func TestOAuthAuthorizeFlow(t *testing.T) {
 	handler, repo, tm, user := setupTestServer(t)
 	ctx := context.Background()
@@ -532,6 +655,79 @@ func TestAuthMiddlewareErrors(t *testing.T) {
 	handler.ServeHTTP(wBadAuth, reqBadAuth)
 	if wBadAuth.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with invalid token, got %d", wBadAuth.Code)
+	}
+}
+
+func TestHealthAndDiscoveryCaching(t *testing.T) {
+	handler, _, _, _ := setupTestServer(t)
+
+	// 1. GET /health
+	reqHealth := httptest.NewRequest("GET", "/health", nil)
+	wHealth := httptest.NewRecorder()
+	handler.ServeHTTP(wHealth, reqHealth)
+	if wHealth.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /health, got %d", wHealth.Code)
+	}
+	if wHealth.Header().Get("Cache-Control") != "public, max-age=60" {
+		t.Fatalf("expected Cache-Control: public, max-age=60, got %s", wHealth.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(wHealth.Body.String(), `"status":"ok"`) {
+		t.Fatalf("expected status ok in /health, got %s", wHealth.Body.String())
+	}
+
+	// 2. GET /api/health
+	reqAPIHealth := httptest.NewRequest("GET", "/api/health", nil)
+	wAPIHealth := httptest.NewRecorder()
+	handler.ServeHTTP(wAPIHealth, reqAPIHealth)
+	if wAPIHealth.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/health, got %d", wAPIHealth.Code)
+	}
+
+	// 3. GET /.well-known/oauth-protected-resource
+	reqWellKnown := httptest.NewRequest("GET", "/.well-known/oauth-protected-resource", nil)
+	wWellKnown := httptest.NewRecorder()
+	handler.ServeHTTP(wWellKnown, reqWellKnown)
+	if wWellKnown.Code != http.StatusOK {
+		t.Fatalf("expected 200 for .well-known, got %d", wWellKnown.Code)
+	}
+	if wWellKnown.Header().Get("Cache-Control") != "public, max-age=86400" {
+		t.Fatalf("expected Cache-Control: public, max-age=86400, got %s", wWellKnown.Header().Get("Cache-Control"))
+	}
+
+	// 4. GET /mcp without SSE headers -> immediate 200 JSON
+	reqMCPProbe := httptest.NewRequest("GET", "/mcp", nil)
+	wMCPProbe := httptest.NewRecorder()
+	handler.ServeHTTP(wMCPProbe, reqMCPProbe)
+	if wMCPProbe.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /mcp probe, got %d", wMCPProbe.Code)
+	}
+	if wMCPProbe.Header().Get("Cache-Control") != "public, max-age=3600" {
+		t.Fatalf("expected Cache-Control: public, max-age=3600, got %s", wMCPProbe.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(wMCPProbe.Body.String(), "streamable-http") {
+		t.Fatalf("expected streamable-http in body, got %s", wMCPProbe.Body.String())
+	}
+
+	// 5. GET /mcp with Accept: text/event-stream but unauthenticated -> 401
+	reqMCPSSEUnauth := httptest.NewRequest("GET", "/mcp", nil)
+	reqMCPSSEUnauth.Header.Set("Accept", "text/event-stream")
+	wMCPSSEUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(wMCPSSEUnauth, reqMCPSSEUnauth)
+	if wMCPSSEUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth SSE, got %d", wMCPSSEUnauth.Code)
+	}
+
+	// 6. GET /mcp with DISABLE_MCP_SSE=true -> 405 Method Not Allowed
+	t.Setenv("DISABLE_MCP_SSE", "true")
+	reqMCPSSEDisabled := httptest.NewRequest("GET", "/mcp", nil)
+	reqMCPSSEDisabled.Header.Set("Accept", "text/event-stream")
+	wMCPSSEDisabled := httptest.NewRecorder()
+	handler.ServeHTTP(wMCPSSEDisabled, reqMCPSSEDisabled)
+	if wMCPSSEDisabled.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for disabled SSE, got %d", wMCPSSEDisabled.Code)
+	}
+	if !strings.Contains(wMCPSSEDisabled.Body.String(), "SSE streaming is disabled") {
+		t.Fatalf("expected SSE disabled error message, got %s", wMCPSSEDisabled.Body.String())
 	}
 }
 

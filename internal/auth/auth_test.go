@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -289,5 +292,96 @@ func TestRefreshTokenGenerationAndHashing(t *testing.T) {
 	tm.SetRefreshTTL(7 * 24 * time.Hour)
 	if tm.RefreshTTL() != 7*24*time.Hour {
 		t.Errorf("expected updated refresh TTL 168h, got %v", tm.RefreshTTL())
+	}
+}
+
+func TestValidateAndFetchCIMD(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. URL syntax validation rules
+	invalidURLs := []string{
+		"http://client.example.com/oauth/metadata.json",
+		"https://client.example.com",
+		"https://client.example.com/",
+		"https://client.example.com/oauth/../metadata.json",
+		"https://client.example.com/oauth/metadata.json#frag",
+		"https://user:pass@client.example.com/oauth/metadata.json",
+	}
+	for _, u := range invalidURLs {
+		if _, err := auth.ValidateCIMDURL(u); err == nil {
+			t.Errorf("expected ValidateCIMDURL(%q) to fail", u)
+		}
+	}
+
+	if _, err := auth.ValidateCIMDURL("https://client.example.com/oauth/metadata.json"); err != nil {
+		t.Fatalf("expected valid CIMD URL, got error: %v", err)
+	}
+
+	// 2. Default SSRF protection blocks localhost and private/loopback IPs
+	auth.CIMDHTTPClient = nil
+	if _, err := auth.FetchCIMDClient(ctx, "https://localhost/client.json"); err == nil {
+		t.Fatalf("expected SSRF check to block localhost")
+	}
+	if _, err := auth.FetchCIMDClient(ctx, "https://127.0.0.1/client.json"); err == nil {
+		t.Fatalf("expected SSRF check to block loopback IP")
+	}
+
+	// 3. Valid and invalid CIMD documents served over HTTPS
+	var srvURL string
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/valid.json":
+			fmt.Fprintf(w, `{
+				"client_id": "%s/valid.json",
+				"client_name": "MCP Desktop Client",
+				"redirect_uris": ["http://127.0.0.1:4321/callback"],
+				"grant_types": ["authorization_code", "refresh_token"],
+				"token_endpoint_auth_method": "none"
+			}`, srvURL)
+		case "/mismatch.json":
+			fmt.Fprintf(w, `{
+				"client_id": "https://other.example.com/client.json",
+				"redirect_uris": ["http://127.0.0.1:4321/callback"]
+			}`)
+		case "/secret.json":
+			fmt.Fprintf(w, `{
+				"client_id": "%s/secret.json",
+				"client_secret": "shh",
+				"redirect_uris": ["http://127.0.0.1:4321/callback"]
+			}`, srvURL)
+		case "/symmetric-auth.json":
+			fmt.Fprintf(w, `{
+				"client_id": "%s/symmetric-auth.json",
+				"token_endpoint_auth_method": "client_secret_basic",
+				"redirect_uris": ["http://127.0.0.1:4321/callback"]
+			}`, srvURL)
+		case "/no-redirects.json":
+			fmt.Fprintf(w, `{
+				"client_id": "%s/no-redirects.json",
+				"redirect_uris": []
+			}`, srvURL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsSrv.Close()
+	srvURL = tlsSrv.URL
+
+	auth.CIMDHTTPClient = tlsSrv.Client()
+	defer func() { auth.CIMDHTTPClient = nil }()
+
+	client, err := auth.FetchCIMDClient(ctx, srvURL+"/valid.json")
+	if err != nil {
+		t.Fatalf("expected valid CIMD fetch to succeed, got: %v", err)
+	}
+	if client.ID != srvURL+"/valid.json" || client.ClientName != "MCP Desktop Client" {
+		t.Fatalf("unexpected CIMD client: %+v", client)
+	}
+
+	for _, badPath := range []string{"/mismatch.json", "/secret.json", "/symmetric-auth.json", "/no-redirects.json", "/missing.json"} {
+		if _, err := auth.FetchCIMDClient(ctx, srvURL+badPath); err == nil {
+			t.Errorf("expected FetchCIMDClient(%s) to fail", badPath)
+		}
 	}
 }
