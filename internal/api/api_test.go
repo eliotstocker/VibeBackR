@@ -2361,7 +2361,7 @@ func TestSelfHostedRootPage(t *testing.T) {
 		if !strings.Contains(wLogo.Header().Get("Content-Type"), "image/svg+xml") {
 			t.Fatalf("expected image/svg+xml content-type on %s, got %s", svgPath, wLogo.Header().Get("Content-Type"))
 		}
-		if !strings.Contains(wLogo.Body.String(), `filter id="cyanGlow"`) {
+		if !strings.Contains(wLogo.Body.String(), `id="brandGrad"`) || !strings.Contains(wLogo.Body.String(), `stroke-linecap="round"`) {
 			t.Fatalf("expected canonical SVG logo in %s response", svgPath)
 		}
 	}

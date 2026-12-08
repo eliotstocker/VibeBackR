@@ -714,7 +714,7 @@ func TestBuildMCPB(t *testing.T) {
 	if !strings.Contains(string(bridgeJS), "logo-dark.png") {
 		t.Fatalf("expected server/index.js fallback serverInfo to reference logo-dark.png")
 	}
-	if logoSVG, ok := files["logo.svg"]; !ok || !strings.Contains(string(logoSVG), `filter id="cyanGlow"`) {
+	if logoSVG, ok := files["logo.svg"]; !ok || !strings.Contains(string(logoSVG), `id="brandGrad"`) || !strings.Contains(string(logoSVG), `stroke-linecap="round"`) {
 		t.Fatalf("logo.svg missing or invalid in .mcpb archive")
 	}
 
